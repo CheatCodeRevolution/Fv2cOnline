@@ -2663,8 +2663,53 @@ function EVI_filterstringname()
     return true
 end
 
+-- Write any 32-bit value into a SecureVarInt object.
+-- SecureVarInt keeps:
+--   _key      = 1 random byte
+--   _parts    = 4 encoded bytes, each = key ^ value byte
+--   _dummy    = plain mirror of the value
+--   _checksum = XOR of the 4 plain value bytes
+-- Writing only the low byte (the old 1~255 logic) leaves the other bytes and
+-- the checksum inconsistent for values > 255, so Get() detects tampering.
+function SetSecureInt(secureObj, value, pType)
+    if not secureObj or secureObj == 0 then return false end
+
+    local is64 = info.x64
+    local keyOff      = is64 and 0x18 or 0x0C
+    local partsOff    = is64 and 0x20 or 0x10
+    local arrayData   = is64 and 0x20 or 0x10
+    local dummyOff    = is64 and 0x38 or 0x1C
+    local checksumOff = is64 and 0x40 or 0x24
+
+    local keyPtr   = gg.getValues({{address = secureObj + keyOff,   flags = pType}})[1].value
+    local partsPtr = gg.getValues({{address = secureObj + partsOff, flags = pType}})[1].value
+    if not keyPtr or keyPtr == 0 or not partsPtr or partsPtr == 0 then return false end
+
+    local keyByte = gg.getValues({{address = keyPtr + arrayData, flags = gg.TYPE_BYTE}})[1].value
+    local function ub(n) if n < 0 then return n + 256 else return n end end
+    local k = ub(keyByte)
+
+    value = math.floor(value) & 0xFFFFFFFF
+    local b0 = value & 0xFF
+    local b1 = (value >> 8) & 0xFF
+    local b2 = (value >> 16) & 0xFF
+    local b3 = (value >> 24) & 0xFF
+    local checksum = b0 ~ b1 ~ b2 ~ b3
+
+    -- Byte order is shuffled by SecureVarInt: parts = {b1, b3, b0, b2}, each ^ key
+    gg.setValues({
+        {address = partsPtr + arrayData,     flags = gg.TYPE_BYTE,  value = k ~ b1},
+        {address = partsPtr + arrayData + 1, flags = gg.TYPE_BYTE,  value = k ~ b3},
+        {address = partsPtr + arrayData + 2, flags = gg.TYPE_BYTE,  value = k ~ b0},
+        {address = partsPtr + arrayData + 3, flags = gg.TYPE_BYTE,  value = k ~ b2},
+        {address = secureObj + dummyOff,     flags = gg.TYPE_DWORD, value = value},
+        {address = secureObj + checksumOff,  flags = gg.TYPE_BYTE,  value = checksum}
+    })
+    return true
+end
+
 function EVI_script()
-    local target = tonumber(EVI_pv1)
+    local target = math.floor(tonumber(EVI_pv1))
     local pType = info.x64 and gg.TYPE_QWORD or gg.TYPE_DWORD
     local itemOff = info.x64 and 0x10 or 0x8
     local amountOff = info.x64 and 0x18 or 0xC
@@ -2684,27 +2729,12 @@ function EVI_script()
             })
         end
 
-        -- Bypass ISecureVar<int> _amount
+        -- Bypass ISecureVar<int> _amount (supports the whole signed int32 range)
         local p = gg.getValues({{address = baseAddr + amountOff, flags = pType}})
         local secureObj = p[1].value
 
         if secureObj ~= nil and secureObj ~= 0 then
-            local q = gg.getValues({{address = secureObj + 0x20, flags = pType}})
-            local partsPtr = q[1].value
-
-            if partsPtr ~= nil and partsPtr ~= 0 then
-                local b = gg.getValues({{address = partsPtr + 0x20, flags = gg.TYPE_BYTE}})
-                local function ub(n) if n < 0 then return n + 256 else return n end end
-                local k0 = ub(b[1].value)
-
-                local encoded = (k0 ~ target) & 0xFF
-
-                gg.setValues({
-                    {address = partsPtr + 0x22, flags = gg.TYPE_BYTE, value = encoded},
-                    {address = secureObj + 0x38, flags = gg.TYPE_DWORD, value = target},
-                    {address = secureObj + 0x40, flags = gg.TYPE_BYTE, value = target}
-                })
-            end
+            SetSecureInt(secureObj, target, pType)
         end
     end
     clearAll()
@@ -2880,15 +2910,16 @@ function EVI_ON()
 
         local amountSelected = false
         while not amountSelected do
-            local pr1 = gg.prompt({'Input Amount (1~255)'}, nil, {[1] = 'number'})
+            local pr1 = gg.prompt({'Input Amount (1~2147483647)'}, nil, {[1] = 'number'})
             if pr1 == nil then 
                 break -- Cancelled amount, break to go back to item selection
             end
-            if #(pr1[1]) > 0 and tonumber(pr1[1]) and tonumber(pr1[1]) >= 1 and tonumber(pr1[1]) <= 255 then
-                EVI_pv1 = pr1[1]
+            local input = tonumber(pr1[1])
+            if input and input == math.floor(input) and input >= 1 and input <= 2147483647 then
+                EVI_pv1 = input
                 amountSelected = true
             else
-                gg.alert("INPUT VALUE 1~255")
+                gg.alert("INPUT VALUE 1~2147483647")
             end
         end
 
@@ -3119,7 +3150,7 @@ function ITM_filterstringname()
 end
 
 function ITM_script()
-    local target = tonumber(ITM_pv1)
+    local target = math.floor(tonumber(ITM_pv1))
     local pType = info.x64 and gg.TYPE_QWORD or gg.TYPE_DWORD
     local itemOff = info.x64 and 0x10 or 0x8
     local amountOff = info.x64 and 0x18 or 0xC
@@ -3139,27 +3170,12 @@ function ITM_script()
             })
         end
 
-        -- Bypass ISecureVar<int> _amount
+        -- Bypass ISecureVar<int> _amount (supports the whole signed int32 range)
         local p = gg.getValues({{address = baseAddr + amountOff, flags = pType}})
         local secureObj = p[1].value
 
         if secureObj ~= nil and secureObj ~= 0 then
-            local q = gg.getValues({{address = secureObj + 0x20, flags = pType}})
-            local partsPtr = q[1].value
-
-            if partsPtr ~= nil and partsPtr ~= 0 then
-                local b = gg.getValues({{address = partsPtr + 0x20, flags = gg.TYPE_BYTE}})
-                local function ub(n) if n < 0 then return n + 256 else return n end end
-                local k0 = ub(b[1].value)
-
-                local encoded = (k0 ~ target) & 0xFF
-
-                gg.setValues({
-                    {address = partsPtr + 0x22, flags = gg.TYPE_BYTE, value = encoded},
-                    {address = secureObj + 0x38, flags = gg.TYPE_DWORD, value = target},
-                    {address = secureObj + 0x40, flags = gg.TYPE_BYTE, value = target}
-                })
-            end
+            SetSecureInt(secureObj, target, pType)
         end
     end
     clearAll()
@@ -3319,15 +3335,16 @@ function ITM_ON()
                 else
                     local amountSelected = false
                     while not amountSelected do
-                        local pr1 = gg.prompt({'Input Amount (1~255)'}, nil, {[1] = 'number'})
+                        local pr1 = gg.prompt({'Input Amount (1~2147483647)'}, nil, {[1] = 'number'})
                         if pr1 == nil then 
                             break -- Cancelled amount, break to go back to item selection
                         end
-                        if #(pr1[1]) > 0 and tonumber(pr1[1]) and tonumber(pr1[1]) >= 1 and tonumber(pr1[1]) <= 255 then
-                            ITM_pv1 = pr1[1]
+                        local input = tonumber(pr1[1])
+                        if input and input == math.floor(input) and input >= 1 and input <= 2147483647 then
+                            ITM_pv1 = input
                             amountSelected = true
                         else
-                            gg.alert("INPUT VALUE 1~255")
+                            gg.alert("INPUT VALUE 1~2147483647")
                         end
                     end
 
